@@ -553,6 +553,92 @@ try {
   await ctx.close();
 } catch(e) { bad('하루 요약이 쓴 글을 자르거나 뺌', '검사 중단: '+String(e.message).split('\n')[0]); }
 
+/* 2-5i. 잘하는 놀이는 빨리 넘어가기 — 2026-12-26 요청 «아이마다 발달 속도가 달라서 잘하는 건 빨리 넘어가고 싶다».
+   점수(10점 만점)를 남긴 최근 prog.n번의 평균이 prog.min 이상이면 익힘 → 추천에서 빠지고 그 영역엔 다음 구간 놀이가 나온다.
+   «이미 잘해요»(체크)는 점수 없이 바로 익힘, «다시 추천에 넣기»는 처음부터 다시 센다. 점수 없는 예전 기록·백업은 그대로 돌아야 한다 */
+try {
+  const {ctx,page,errs} = await fresh();
+  page.on('dialog', d=>d.accept());
+  page.setDefaultTimeout(4000);
+  const r = await page.evaluate(()=>{
+    const out={}; const y=k=>addDays(todayStr(),-k);
+    const mk=(n,sc)=>sc.map((s,i)=>({date:y(sc.length-i),n:n,res:'happy',cond:null,score:s}));
+    sugCache={}; playLogs=[]; playState={}; prog={n:3,min:8};
+    const first=suggestToday(); const a=first[0], b=first[1];
+    const domA=PLAYS.find(p=>p.n===a).dom;
+    /* ① 3번 평균 8.7 → 익힘, 7.7 → 아님, 2번뿐 → 아님 */
+    playLogs=mk(a,[9,8,9]).concat(mk(b,[7,8,8]));
+    out.aM=isMastered(a); out.bM=isMastered(b);
+    playLogs=playLogs.concat(mk(first[2],[10,10])); out.cM=isMastered(first[2]);
+    prog.n=2; out.cM2=isMastered(first[2]); prog.n=3;
+    /* ② 익힌 놀이는 다음 날 추천에서 빠지고, 같은 영역 놀이가 대신 나온다 */
+    sugCache={}; const next=suggestToday();
+    out.nextLen=next.length; out.aGone=!next.includes(a);
+    out.domA=next.some(n=>PLAYS.find(p=>p.n===n).dom===domA);
+    /* ③ 다시 추천에 넣기 → 판정 처음부터, 점수 기록은 남음 */
+    unmaster(a); out.aAfterUn=isMastered(a); out.scoresKept=playLogs.filter(l=>l.n===a&&l.score!=null).length;
+    /* ④ 이미 잘해요 → 바로 익힘 */
+    markKnown(b); out.bKnown=isMastered(b);
+    /* ⑤ 지금 구간의 한 영역을 다 익히면 그 영역은 다음 구간 놀이로 */
+    playLogs=[]; playState={}; sugCache={};
+    const m=Math.min(monthAge(),MAX_PLAY_M), cur=playsAt(m), bandEnd=Math.max.apply(null,cur.map(pEnd));
+    const start=Math.min.apply(null,cur.map(p=>p.m));
+    const pool=PLAYS.filter(p=>(p.m<=m&&m<=pEnd(p))||(start>0&&p.m<=start-1&&start-1<=pEnd(p)));
+    pool.filter(p=>p.dom===domA).forEach(p=>{ pstate(p.n).known=todayStr(); });
+    const adv=suggestToday(); const pa=adv.map(n=>PLAYS.find(p=>p.n===n)).find(p=>p.dom===domA);
+    out.adv=pa?pa.m>bandEnd:false; out.advLen=adv.length;
+    /* ⑥ 예전 백업(점수·prog 없음)도 되살아나고 기준은 그대로 */
+    prog={n:4,min:9};
+    applyBackup({child:child,logs:[],playLogs:[{date:y(1),n:a,res:'happy',cond:null}],playState:{}});
+    out.oldOk=playLogs.length===1&&prog.n===4&&!isMastered(a);
+    /* ⑦ 새 백업 왕복 — 점수·이미 잘해요·기준이 함께 간다 */
+    playLogs=mk(a,[9,9,9,9]); playState={}; pstate(b).known=todayStr();
+    const j=backupJSON(); playLogs=[]; playState={}; prog={n:3,min:8};
+    applyBackup(JSON.parse(j));
+    out.rt=isMastered(a)&&isMastered(b)&&prog.n===4&&prog.min===9;
+    /* ⑧ 합치기로 «이미 잘해요»가 넘어온다 */
+    playState={}; mergeBackup(JSON.parse(j)); out.mergeKnown=isMastered(b);
+    prog={n:3,min:8}; store.set('prog',prog);
+    return out;
+  });
+  /* ⑨ 화면: 반응 + 점수 9점 → 저장하면 기록에 score 9, 세 번째 고득점이면 오늘 추천에서 그 칸만 바뀐다 */
+  const ui = await page.evaluate(()=>{ playLogs=[]; playState={}; logs=[]; sugCache={};
+    const s=suggestToday(); const n=s[0];
+    playLogs=[{date:addDays(todayStr(),-2),n:n,res:'happy',cond:null,score:9},{date:addDays(todayStr(),-1),n:n,res:'happy',cond:null,score:8}];
+    save(); go('feedback',n); return {n:n, before:s.slice()}; });
+  await page.waitForTimeout(120);
+  await page.click('.emobtn >> nth=0');
+  await page.click('.scorebtn >> nth=3'); await page.click('.scorebtn >> nth=3');   /* 두 번 누르면 풀린다 */
+  const unset = await page.evaluate(()=>fb.score);
+  await page.click('.scorebtn >> nth=8');
+  await page.click('button.pri:has-text("저장")'); await page.waitForTimeout(150);
+  const after = await page.evaluate(n=>({sc:(playLogs.slice(-1)[0]||{}).score, m:isMastered(n), today:sugCache[todayStr()].l, msg:document.querySelector('main').innerText}), ui.n);
+  await page.evaluate(n=>go('card',n), ui.n); await page.waitForTimeout(150);
+  const cardTxt = await page.evaluate(()=>document.querySelector('main').innerText);
+  const probs=[];
+  if(!r.aM) probs.push('3번 평균 8.7점인데 익힘이 아님');
+  if(r.bM) probs.push('3번 평균 7.7점인데 익힘');
+  if(r.cM) probs.push('2번만 기록했는데 익힘');
+  if(!r.cM2) probs.push('기준을 2번으로 바꿨는데 익힘이 아님');
+  if(!(r.nextLen===4&&r.aGone&&r.domA)) probs.push('익힌 놀이가 추천에 남거나 그 영역 칸이 빔 '+JSON.stringify(r));
+  if(r.aAfterUn||r.scoresKept!==3) probs.push('다시 추천에 넣기가 이상함 '+r.aAfterUn+'/'+r.scoresKept);
+  if(!r.bKnown) probs.push('«이미 잘해요»가 익힘이 안 됨');
+  if(!(r.adv&&r.advLen===4)) probs.push('한 영역을 다 익혔는데 다음 구간 놀이가 안 나옴');
+  if(!r.oldOk) probs.push('점수 없는 예전 백업에서 문제');
+  if(!r.rt) probs.push('백업 왕복에서 점수·익힘·기준이 빠짐');
+  if(!r.mergeKnown) probs.push('합치기에서 «이미 잘해요»가 안 넘어옴');
+  if(unset!==null) probs.push('점수를 두 번 눌러도 안 풀림');
+  if(after.sc!==9) probs.push('화면에서 고른 점수가 저장 안 됨 '+after.sc);
+  if(!after.m) probs.push('세 번째 고득점 뒤 익힘이 아님');
+  if(after.today.includes(ui.n)||after.today.length!==4) probs.push('익힌 놀이가 오늘 추천에 남음 '+JSON.stringify(after.today));
+  if(after.today.filter((x,i)=>x!==ui.before[i]).length!==1) probs.push('오늘 추천의 다른 칸까지 바뀜');
+  if(!/익혔어요/.test(after.msg)) probs.push('저장 안내에 익힘 문구가 없음');
+  if(!/익힌 놀이예요/.test(cardTxt)) probs.push('카드에 익힘 표시가 없음');
+  (probs.length||errs.length) ? bad('놀이 점수·익힘(빨리 넘어가기)', probs.concat(errs.slice(0,2)).join(' / '))
+    : ok('놀이 점수·익힘 — 최근 3번 평균 8점 이상이면 추천에서 빠지고 다음 놀이로, 이미 잘해요·다시 넣기·예전 백업·합치기 정상');
+  await ctx.close();
+} catch(e) { bad('놀이 점수·익힘(빨리 넘어가기)', '검사 중단: '+String(e.message).split('\n')[0]); }
+
 /* 2-5h. «이번 주말 어디 갈까» — 지어낸 행사 몇 개를 넣어 거르기가 맞는지. 아이 10개월·인천 기준:
    주말에 열리는 인천 전연령 행사는 나오고, 36개월 이상 행사·다른 지역 행사·지난 행사는 빠지고, «나이 맞는 것만»을 끄면 36개월 행사가 나온다.
    네트워크 없이(목록을 못 받은 상태) 홈·행사 화면이 오류 없이 그려지는지도 본다. (공개 저장소라 행사 이름은 전부 «예시») */
